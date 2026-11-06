@@ -17,6 +17,7 @@ use dynamo_kv_events::zmq_wire::{
 };
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 
+use super::copy_lifetime::CopyLifetimeTracker;
 use super::{PublisherInput, ZmqRecoveryConfig};
 use crate::kv_router::metrics::kv_publisher_metrics;
 use crate::utils::zmq::{connect_sub_socket, multipart_message};
@@ -115,6 +116,7 @@ pub(super) async fn start_zmq_listener(
         return;
     }
 
+    let mut copy_lifetimes = CopyLifetimeTracker::default();
     let mut messages_processed = 0u64;
     let mut last_source_cursors = HashMap::<u32, u64>::new();
     let mut last_message = tokio::time::Instant::now();
@@ -138,6 +140,7 @@ pub(super) async fn start_zmq_listener(
             }, if !expired => {
                 let (rank, _) = liveness.expect("deadline requires negotiated liveness");
                 let worker = WorkerWithDpRank::new(worker_id, rank);
+                copy_lifetimes.clear(rank);
                 let clear = normalizer.preprocess_with_reason(
                     RawKvEvent::AllBlocksCleared { ownership: None }, worker
                 ).expect("clear is accepted");
@@ -194,6 +197,7 @@ pub(super) async fn start_zmq_listener(
                 // continue without discarding their cached residency.
                 let clear_on_gap = discontinuity && liveness.is_some();
                 if discontinuity {
+                    copy_lifetimes.clear(dp_rank);
                     tracing::warn!(
                         endpoint = %zmq_endpoint,
                         source_cursor = engine_seq,
@@ -215,7 +219,7 @@ pub(super) async fn start_zmq_listener(
                         .expect("synthetic clear event always normalizes");
                     events.push(event);
                 }
-                normalize_batch(batch, &mut normalizer, worker, &next_event_id, &mut events);
+                normalize_batch(batch, &mut normalizer, worker, &next_event_id, &mut events, &mut copy_lifetimes);
                 if !events.is_empty() {
                     let event_count = events.len() as u64;
                     if tx.send(PublisherInput::Events(events)).is_err() {
@@ -247,8 +251,12 @@ pub(super) fn normalize_batch(
     worker: WorkerWithDpRank,
     next_event_id: &AtomicU64,
     events: &mut Vec<PlacementEvent>,
+    copy_lifetimes: &mut CopyLifetimeTracker,
 ) {
     let metrics = kv_publisher_metrics();
+    if let Some(metrics) = &metrics {
+        copy_lifetimes.observe(&batch, worker.dp_rank, metrics);
+    }
     events.reserve(batch.events.len());
     for raw_event in batch.events {
         let event_type = raw_event.event_type_label();

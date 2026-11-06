@@ -42,6 +42,7 @@ use dynamo_state_sync::membership::KvEventSource as DiscoveredKvEventSource;
 
 mod attachment_owner;
 mod batching;
+mod copy_lifetime;
 mod event_processor;
 mod multimodal_embedding_cache;
 mod sinks;

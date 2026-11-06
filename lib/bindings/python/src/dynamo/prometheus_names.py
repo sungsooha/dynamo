@@ -322,6 +322,12 @@ class frontend_service:
 class kv_publisher:
     """KV Publisher metrics"""
 
+    # Reusable KV copy lifetime, measured from engine store to remove timestamps.
+    COPY_LIFETIME_SECONDS = "kv_copy_lifetime_seconds"
+    # Reusable KV copies observed stored and not yet removed.
+    COPIES_RESIDENT = "kv_copies_resident"
+    # KV copy accounting by outcome.
+    COPY_EVENTS_TOTAL = "kv_copy_events_total"
     # Total number of raw events dropped by engines before reaching publisher (detected via event_id gaps)
     ENGINES_DROPPED_EVENTS_TOTAL = "kv_publisher_engines_dropped_events_total"
     # Total number of ZMQ KV events seen by the relay, labeled by stage and event type

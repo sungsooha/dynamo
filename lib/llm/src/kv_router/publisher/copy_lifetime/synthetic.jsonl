@@ -1,0 +1,4 @@
+[0.0,[{"type":"BlockStored","block_hashes":[42],"token_ids":[],"block_size":16,"medium":"GPU","group_idx":0},{"type":"BlockStored","block_hashes":[42,43],"token_ids":[],"block_size":16,"medium":"CPU","group_idx":3}],0]
+[50.0,[{"type":"BlockStored","block_hashes":[42],"token_ids":[],"block_size":16,"medium":"CPU","group_idx":3}],0]
+[150.0,[{"type":"BlockRemoved","block_hashes":[42,99],"medium":"GPU","group_idx":0}],0]
+[350.0,[{"type":"BlockRemoved","block_hashes":[42,43],"medium":"CPU","group_idx":3}],0]

@@ -360,7 +360,30 @@ Workers that publish KV cache events to the router: vLLM and SGLang with `--kv-e
 | `dynamo_component_kv_publisher_zmq_filtered_events_total` | counter | `event_type`, `reason` | KV events filtered out before conversion. | |
 | `dynamo_component_kv_publisher_zmq_conversion_issues_total` | counter | `event_type`, `reason` | KV events dropped because they could not be converted. | |
 | `dynamo_component_kv_publisher_zmq_suspicious_events_total` | counter | `event_type`, `reason` | Suspicious KV events that were still forwarded. | |
+| `dynamo_component_kv_copy_lifetime_seconds` | histogram | `storage_tier`, `cache_group`, `dp_rank` | Reusable KV copy lifetime from engine store to remove timestamps, before routing filters. | Experimental |
+| `dynamo_component_kv_copies_resident` | gauge | `storage_tier`, `cache_group`, `dp_rank` | Observed reusable copies stored and not yet removed. | Experimental |
+| `dynamo_component_kv_copy_events_total` | counter | `storage_tier`, `cache_group`, `dp_rank`, `outcome` | Copy accounting outcomes. | Experimental |
 | `dynamo_component_worker_prefill_completion_enqueue_failures_total` | counter | `reason` | Prefill-completion events dropped because the local publish queue was full or closed. vLLM, SGLang, and TensorRT-LLM aggregated and decode workers only, whether or not they publish KV events. | |
+
+Copy metrics cover worker-local framework events received through the ZMQ listener, including recovery ingestion.
+They use engine batch timestamps and pair each removal with the oldest live store of the same hash, rank, tier, and group.
+Another store of a live hash represents another copy. Use incremental reporting. Full-state re-sends inflate residency.
+Unmatched removals produce no lifetime sample. Copies still resident produce no lifetime sample until removal.
+
+`storage_tier` is `device`, `host_pinned`, `disk`, or `external`, from Dynamo's storage-medium mapping.
+Missing medium means `device`. Unknown media, non-local placements, and cache-owner ownership are excluded.
+`cache_group` is the engine group index, or `unknown` when absent. Ranks and groups are local to the worker.
+Label children appear when their rank, tier, and group first arrive. Every outcome starts at zero for that combination.
+
+`outcome` is `stored`, `removed`, `stored_without_hash`, `removed_without_store`, `cleared`, or `invalid_timestamp`.
+Counts refer to copies, except `stored_without_hash` counts events and `invalid_timestamp` counts events with non-finite times or pairs with invalid durations.
+Non-finite timestamps and negative durations produce no lifetime sample. Non-finite timestamps also discard the source rank's tracked copies.
+Clear events, source sequence gaps, heartbeat expiry, and listener shutdown discard live copies and count them as `cleared`.
+Clear events affect only their source rank. Discarded copies produce no lifetime samples.
+
+Histogram buckets in seconds are 1, 2, 5, 10, 20, 30, 60, 90, 120, 180, 240, 300, 450, 600, 900, 1200, 1800, and 3600, plus infinity.
+Histogram quantiles estimate lifetimes of removed copies. A scrape window selects removal times, not store times.
+These metrics do not cover manual publisher calls or TensorRT-LLM's default polling path.
 
 ### Engine State
 

@@ -4,6 +4,7 @@
 //! Opt-in replay recovery for a rank's ZMQ KV event listener.
 
 use super::PublisherInput;
+use super::copy_lifetime::CopyLifetimeTracker;
 use super::zmq_listener::{is_mismatched_rank, normalize_batch, split_zmq_kv_batch};
 use crate::utils::zmq::multipart_message;
 #[cfg(test)]
@@ -232,6 +233,7 @@ impl Drop for ReportStop<'_> {
 /// Applies batches in sequence order through the live path's normalizer and event processor.
 pub(super) struct RecoveryIngest<'a> {
     cursor: ReplayCursor,
+    copy_lifetimes: CopyLifetimeTracker,
     normalizer: &'a mut ZmqEventNormalizer,
     tx: &'a mpsc::UnboundedSender<PublisherInput>,
     next_event_id: &'a AtomicU64,
@@ -249,6 +251,7 @@ impl<'a> RecoveryIngest<'a> {
     ) -> Self {
         Self {
             cursor: ReplayCursor::new(MAX_REPLAY_BYTES),
+            copy_lifetimes: CopyLifetimeTracker::default(),
             normalizer,
             tx,
             next_event_id,
@@ -280,6 +283,7 @@ impl<'a> RecoveryIngest<'a> {
                         self.worker,
                         self.next_event_id,
                         &mut events,
+                        &mut self.copy_lifetimes,
                     );
                     if !events.is_empty() {
                         self.tx
