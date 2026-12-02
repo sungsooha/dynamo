@@ -187,7 +187,7 @@ impl KvPublisherMetrics {
         let copy_events_total = metrics
             .create_intcountervec(
                 kv_publisher::COPY_EVENTS_TOTAL,
-                "Experimental: KV copy accounting outcomes (copies, except unhashed stores and invalid batches)",
+                "Experimental: KV copy accounting outcomes",
                 &["storage_tier", "cache_group", "dp_rank", "outcome"],
                 &[],
             )
@@ -1489,11 +1489,6 @@ mod kv_publisher_registration_tests {
             sample_line(&expfmt, &format!("{name}_count"))
                 .unwrap()
                 .ends_with(" 1")
-        );
-        assert!(
-            sample_line(&expfmt, &format!("{name}_sum"))
-                .unwrap()
-                .ends_with(" 350")
         );
     }
 

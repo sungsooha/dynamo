@@ -42,14 +42,3 @@ inconsistent, or a reset barrier fails.
 
 The in-process foundation does not establish durable KVCR continuity. Do not
 strengthen the ordinary event pipeline to imply that guarantee.
-
-## KV Copy Lifetime Metrics
-
-The ZMQ listener and recovery ingest track experimental worker-local copy lifetime,
-residency, and accounting outcomes before routing filters. Use
-`dynamo_component_kv_copy_lifetime_seconds` for removed-copy lifetimes,
-`dynamo_component_kv_copies_resident` for observed live copies, and
-`dynamo_component_kv_copy_events_total` to check accounting gaps. Preserve engine
-batch timestamps, oldest-first pairing, and rank-local invalidation; discarded
-copies count as `cleared` and never produce lifetime samples. See the Metrics
-Catalog for labels, outcomes, buckets, and reporting limits.

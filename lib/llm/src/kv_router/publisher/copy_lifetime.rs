@@ -7,15 +7,20 @@
 use std::collections::{HashMap, VecDeque};
 
 use dynamo_kv_events::residency::StorageTier;
-use dynamo_kv_events::zmq_wire::{KvEventBatch, RawKvEvent};
+use dynamo_kv_events::zmq_wire::{KvEventBatch, KvEventOwnership, Locality, RawKvEvent};
 use prometheus::{Histogram, IntCounter, IntGauge};
 
 use crate::kv_router::metrics::KvPublisherMetrics;
 
-const OUTCOMES: [&str; 6] = [
+const STORED: usize = 0;
+const REMOVED: usize = 1;
+const REMOVED_WITHOUT_STORE: usize = 2;
+const CLEARED: usize = 3;
+const INVALID_TIMESTAMP: usize = 4;
+
+const OUTCOMES: [&str; 5] = [
     "stored",
     "removed",
-    "stored_without_hash",
     "removed_without_store",
     "cleared",
     "invalid_timestamp",
@@ -30,15 +35,15 @@ struct CopySeries {
     stores: HashMap<u64, VecDeque<f64>>,
     lifetime: Histogram,
     resident: IntGauge,
-    outcomes: [IntCounter; 6],
+    outcomes: [IntCounter; 5],
 }
 
 impl CopySeries {
     fn clear(&mut self) {
         let count: usize = self.stores.values().map(VecDeque::len).sum();
-        self.stores.clear();
+        self.stores = HashMap::new();
         self.resident.sub(count as i64);
-        self.outcomes[4].inc_by(count as u64);
+        self.outcomes[CLEARED].inc_by(count as u64);
     }
 }
 
@@ -52,25 +57,20 @@ impl CopyLifetimeTracker {
         for event in &batch.events {
             // Cache-owner placements have a different lifetime domain. Do not
             // pair them with framework stores that happen to use the same hash.
-            if !matches!(
-                event.ownership(),
-                Ok(dynamo_kv_events::zmq_wire::KvEventOwnership::Framework)
-            ) {
+            if !matches!(event.ownership(), Ok(KvEventOwnership::Framework)) {
                 continue;
             }
-            let (hashes, medium, group, stored) = match event {
+            let (hashes, group, stored) = match event {
                 RawKvEvent::BlockStored {
                     block_hashes,
-                    medium,
                     group_idx,
                     ..
-                } => (block_hashes, medium, *group_idx, true),
+                } => (block_hashes, *group_idx, true),
                 RawKvEvent::BlockRemoved {
                     block_hashes,
-                    medium,
                     group_idx,
                     ..
-                } => (block_hashes, medium, *group_idx, false),
+                } => (block_hashes, *group_idx, false),
                 RawKvEvent::AllBlocksCleared { .. } => {
                     self.clear(rank);
                     continue;
@@ -79,14 +79,11 @@ impl CopyLifetimeTracker {
             };
             // Match the normalizer's legacy default, but never invent a tier for
             // an unknown medium. Remote placements are not worker-local copies.
-            if event
-                .locality()
-                .is_some_and(|l| l != dynamo_kv_events::zmq_wire::Locality::Local)
-            {
+            if event.locality().is_some_and(|l| l != Locality::Local) {
                 continue;
             }
-            let Some(tier) = medium
-                .as_deref()
+            let Some(tier) = event
+                .medium()
                 .map_or(Some(StorageTier::Device), StorageTier::from_kv_medium)
             else {
                 continue;
@@ -112,39 +109,28 @@ impl CopyLifetimeTracker {
                     }),
                 }
             });
-            if !batch.ts.is_finite() {
-                series.outcomes[5].inc();
-                // An untimed removal can consume any of this rank's copies.
-                // Do not pair later removals across that missing history.
-                self.clear(rank);
-                continue;
-            }
-            if stored && hashes.is_empty() {
-                // An event with no hash does not identify a reusable copy.
-                series.outcomes[2].inc();
-            }
             for hash in hashes {
                 let hash = hash.into_u64();
                 if stored {
                     series.stores.entry(hash).or_default().push_back(batch.ts);
                     series.resident.inc();
-                    series.outcomes[0].inc();
+                    series.outcomes[STORED].inc();
                 } else {
-                    let start = series.stores.get_mut(&hash).and_then(VecDeque::pop_front);
-                    if series.stores.get(&hash).is_some_and(VecDeque::is_empty) {
+                    let Some(starts) = series.stores.get_mut(&hash) else {
+                        series.outcomes[REMOVED_WITHOUT_STORE].inc();
+                        continue;
+                    };
+                    let start = starts.pop_front().expect("empty queues are removed");
+                    if starts.is_empty() {
                         series.stores.remove(&hash);
                     }
-                    if let Some(start) = start {
-                        series.resident.dec();
-                        series.outcomes[1].inc();
-                        let lifetime = batch.ts - start;
-                        if lifetime.is_finite() && lifetime >= 0. {
-                            series.lifetime.observe(lifetime);
-                        } else {
-                            series.outcomes[5].inc();
-                        }
+                    series.resident.dec();
+                    series.outcomes[REMOVED].inc();
+                    let lifetime = batch.ts - start;
+                    if lifetime >= 0.0 {
+                        series.lifetime.observe(lifetime);
                     } else {
-                        series.outcomes[3].inc();
+                        series.outcomes[INVALID_TIMESTAMP].inc();
                     }
                 }
             }

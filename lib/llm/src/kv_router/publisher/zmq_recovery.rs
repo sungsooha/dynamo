@@ -233,6 +233,7 @@ impl Drop for ReportStop<'_> {
 /// Applies batches in sequence order through the live path's normalizer and event processor.
 pub(super) struct RecoveryIngest<'a> {
     cursor: ReplayCursor,
+    metrics: Option<&'a crate::kv_router::metrics::KvPublisherMetrics>,
     copy_lifetimes: CopyLifetimeTracker,
     normalizer: &'a mut ZmqEventNormalizer,
     tx: &'a mpsc::UnboundedSender<PublisherInput>,
@@ -248,9 +249,11 @@ impl<'a> RecoveryIngest<'a> {
         next_event_id: &'a AtomicU64,
         worker: WorkerWithDpRank,
         expected_rank: Option<u32>,
+        metrics: Option<&'a crate::kv_router::metrics::KvPublisherMetrics>,
     ) -> Self {
         Self {
             cursor: ReplayCursor::new(MAX_REPLAY_BYTES),
+            metrics,
             copy_lifetimes: CopyLifetimeTracker::default(),
             normalizer,
             tx,
@@ -284,6 +287,7 @@ impl<'a> RecoveryIngest<'a> {
                         self.next_event_id,
                         &mut events,
                         &mut self.copy_lifetimes,
+                        self.metrics,
                     );
                     if !events.is_empty() {
                         self.tx
@@ -373,6 +377,7 @@ pub(super) async fn recovering_listener(
         set_status(&config.status, KvStreamStatus::Recovering);
         let _ = accepted.send(());
     };
+    ingest.copy_lifetimes.clear(config.dp_rank);
     set_status(&config.status, outcome);
     // Hold the final status, refusing restarts, until the owner stops this source.
     loop {
@@ -534,6 +539,12 @@ mod socket_tests {
     }
     impl Fixture {
         fn new(timeout: Duration) -> Self {
+            Self::with_metrics(timeout, None)
+        }
+        fn with_metrics(
+            timeout: Duration,
+            metrics: Option<Arc<crate::kv_router::metrics::KvPublisherMetrics>>,
+        ) -> Self {
             let ctx = tmq::Context::new();
             let live = tmq::publish(&ctx)
                 .set_linger(0)
@@ -567,6 +578,7 @@ mod socket_tests {
                     status,
                     commands: receiver,
                 }),
+                metrics,
             ));
             Self {
                 live,
@@ -709,6 +721,49 @@ mod socket_tests {
     }
     fn payload(rank: i32) -> Vec<u8> {
         rmp_serde::to_vec(&(0.0_f64, vec![vec!["AllBlocksCleared"]], Some(rank))).unwrap()
+    }
+
+    #[tokio::test]
+    async fn copy_lifetime_terminal_recovery_failure_clears_before_hold() {
+        use super::super::zmq_listener::tests::{copy_counts, copy_payload};
+        for missing_history in [true, false] {
+            let metrics = Arc::new(crate::kv_router::metrics::KvPublisherMetrics::for_test());
+            let mut f = Fixture::with_metrics(Duration::from_secs(5), Some(metrics.clone()));
+            let id = f.request(0).await;
+            f.send(&id, 0, copy_payload(1., "BlockStored")).await;
+            f.events().await;
+            assert_eq!(copy_counts(&metrics), (1, 0, 0));
+            if missing_history {
+                f.send(&id, -1, vec![]).await;
+                f.barrier().await;
+                f.status(KvStreamStatus::Success).await;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while *f.updates.borrow() == KvStreamStatus::Success {
+                        f.live(2).await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let id = f.request(1).await;
+                f.send(&id, 2, payload(0)).await;
+                f.send(&id, -1, vec![]).await;
+                f.status(KvStreamStatus::MissingHistory {
+                    expected: 1,
+                    got: 2,
+                })
+                .await;
+            } else {
+                // A batch frame without data is fatal, rather than retryable.
+                f.send(&id, 1, vec![]).await;
+                assert!(matches!(
+                    f.final_status().await,
+                    KvStreamStatus::Failed { .. }
+                ));
+            }
+            assert_eq!(copy_counts(&metrics), (0, 1, 0));
+            assert!(!f.listener.is_finished());
+        }
     }
 
     #[tokio::test]
@@ -924,6 +979,41 @@ mod socket_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_lifetime_recovery_applies_each_sequence_once() {
+        use super::super::zmq_listener::tests::{copy_counts, copy_payload};
+        let metrics = crate::kv_router::metrics::KvPublisherMetrics::for_test();
+        let mut normalizer = ZmqEventNormalizer::new(1);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let next = AtomicU64::new(0);
+        let mut ingest = RecoveryIngest::new(
+            &mut normalizer,
+            &tx,
+            &next,
+            WorkerWithDpRank::new(1, 0),
+            Some(0),
+            Some(&metrics),
+        );
+        ingest.apply(0, copy_payload(1., "BlockStored")).unwrap();
+        ingest.apply(1, copy_payload(3., "BlockRemoved")).unwrap();
+        ingest.apply(1, copy_payload(3., "BlockRemoved")).unwrap();
+        assert_eq!(copy_counts(&metrics), (0, 0, 1));
+        assert_eq!(
+            metrics
+                .copy_events_total
+                .with_label_values(&["device", "0", "0", "removed"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .copy_events_total
+                .with_label_values(&["device", "0", "0", "removed_without_store"])
+                .get(),
+            0
+        );
+    }
+
     #[test]
     fn end_marker_is_explicit() {
         assert_eq!(

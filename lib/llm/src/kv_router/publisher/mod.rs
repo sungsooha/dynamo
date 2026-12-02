@@ -196,6 +196,7 @@ impl KvEventSource {
                             liveness,
                             engine_owned_mm_identity,
                             recovery,
+                            crate::kv_router::metrics::kv_publisher_metrics(),
                         ));
                 let listener_abort_handle = listener_handle.abort_handle();
                 let supervisor_handle =

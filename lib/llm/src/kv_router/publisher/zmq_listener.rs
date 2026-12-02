@@ -19,7 +19,7 @@ use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 
 use super::copy_lifetime::CopyLifetimeTracker;
 use super::{PublisherInput, ZmqRecoveryConfig};
-use crate::kv_router::metrics::kv_publisher_metrics;
+use crate::kv_router::metrics::KvPublisherMetrics;
 use crate::utils::zmq::{connect_sub_socket, multipart_message};
 
 pub(super) struct DecodedZmqKvBatch {
@@ -74,6 +74,7 @@ pub(super) async fn start_zmq_listener(
     liveness: Option<(u32, std::time::Duration)>,
     engine_owned_mm_identity: bool,
     recovery: Option<ZmqRecoveryConfig>,
+    metrics: Option<Arc<KvPublisherMetrics>>,
 ) {
     tracing::debug!(
         "KVEventPublisher connecting to ZMQ endpoint {} (topic '{}')",
@@ -92,6 +93,7 @@ pub(super) async fn start_zmq_listener(
             &next_event_id,
             WorkerWithDpRank::new(worker_id, recovery.dp_rank),
             expected_rank,
+            metrics.as_deref(),
         );
         super::zmq_recovery::recovering_listener(
             &zmq_endpoint,
@@ -219,7 +221,10 @@ pub(super) async fn start_zmq_listener(
                         .expect("synthetic clear event always normalizes");
                     events.push(event);
                 }
-                normalize_batch(batch, &mut normalizer, worker, &next_event_id, &mut events, &mut copy_lifetimes);
+                normalize_batch(
+                    batch, &mut normalizer, worker, &next_event_id, &mut events,
+                    &mut copy_lifetimes, metrics.as_deref(),
+                );
                 if !events.is_empty() {
                     let event_count = events.len() as u64;
                     if tx.send(PublisherInput::Events(events)).is_err() {
@@ -252,41 +257,160 @@ pub(super) fn normalize_batch(
     next_event_id: &AtomicU64,
     events: &mut Vec<PlacementEvent>,
     copy_lifetimes: &mut CopyLifetimeTracker,
+    metrics: Option<&KvPublisherMetrics>,
 ) {
-    let metrics = kv_publisher_metrics();
-    if let Some(metrics) = &metrics {
+    if let Some(metrics) = metrics {
         copy_lifetimes.observe(&batch, worker.dp_rank, metrics);
     }
     events.reserve(batch.events.len());
     for raw_event in batch.events {
         let event_type = raw_event.event_type_label();
-        if let Some(metrics) = &metrics {
+        if let Some(metrics) = metrics {
             metrics.increment_zmq_event("received", event_type);
         }
         let raw_event = match normalizer.preprocess_with_reason(raw_event, worker) {
             Ok(raw_event) => raw_event,
             Err(reason) => {
-                if let Some(metrics) = &metrics {
+                if let Some(metrics) = metrics {
                     metrics.increment_zmq_filtered_event(event_type, reason.as_label());
                 }
                 continue;
             }
         };
-        if let Some(metrics) = &metrics {
+        if let Some(metrics) = metrics {
             metrics.increment_zmq_event("accepted", event_type);
         }
         let event_id = next_event_id.fetch_add(1, Ordering::SeqCst);
         let Some(event) = normalizer.normalize_preprocessed(raw_event, event_id, worker) else {
-            if let Some(metrics) = &metrics {
+            if let Some(metrics) = metrics {
                 metrics.increment_zmq_conversion_issue(event_type, "conversion_none");
             }
             continue;
         };
         if matches!(event.event.data, KvCacheEventData::Stored(ref data) if data.blocks.is_empty())
-            && let Some(metrics) = &metrics
+            && let Some(metrics) = metrics
         {
             metrics.increment_zmq_suspicious_event(event_type, "empty_store_blocks");
         }
         events.push(event);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use futures::SinkExt;
+    use std::time::Duration;
+    use tmq::AsZmqSocket;
+
+    pub(crate) fn copy_payload(ts: f64, kind: &str) -> Vec<u8> {
+        let event = serde_json::json!({
+            "type": kind, "block_hashes": [42], "medium": "GPU", "group_idx": 0,
+            "parent_block_hash": null, "token_ids": [1], "block_size": 1
+        });
+        rmp_serde::to_vec_named(&(ts, vec![event], Some(0_i32))).unwrap()
+    }
+
+    pub(crate) fn copy_counts(metrics: &KvPublisherMetrics) -> (i64, u64, u64) {
+        let labels = &["device", "0", "0"];
+        (
+            metrics.copies_resident.with_label_values(labels).get(),
+            metrics
+                .copy_events_total
+                .with_label_values(&["device", "0", "0", "cleared"])
+                .get(),
+            metrics
+                .copy_lifetime_seconds
+                .with_label_values(labels)
+                .get_sample_count(),
+        )
+    }
+
+    async fn live_invalidation(expires: bool) {
+        let metrics = Arc::new(KvPublisherMetrics::for_test());
+        let ctx = tmq::Context::new();
+        let mut socket = tmq::publish(&ctx)
+            .set_linger(0)
+            .bind("tcp://127.0.0.1:*")
+            .unwrap();
+        let endpoint = socket.get_socket().get_last_endpoint().unwrap().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let listener = tokio::spawn(start_zmq_listener(
+            endpoint,
+            String::new(),
+            1,
+            tx,
+            cancel.clone(),
+            1,
+            Arc::new(AtomicU64::new(0)),
+            None,
+            None,
+            Some(0),
+            expires.then_some((0, Duration::from_millis(500))),
+            false,
+            None,
+            Some(metrics.clone()),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Retry a harmless clear until the subscriber is connected.
+            let mut retry = tokio::time::interval(Duration::from_millis(10));
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(_) = rx.recv() => break,
+                    _ = retry.tick() => {
+                        socket.send(tmq::Multipart::from(vec![vec![], 0_u64.to_be_bytes().to_vec(),
+                            copy_payload(0., "AllBlocksCleared")])).await.unwrap();
+                    }
+                }
+            }
+            socket
+                .send(tmq::Multipart::from(vec![
+                    vec![],
+                    1_u64.to_be_bytes().to_vec(),
+                    copy_payload(1., "BlockStored"),
+                ]))
+                .await
+                .unwrap();
+            loop {
+                let PublisherInput::Events(events) = rx.recv().await.unwrap() else {
+                    panic!("expected events")
+                };
+                if events
+                    .iter()
+                    .any(|e| matches!(e.event.data, KvCacheEventData::Stored(_)))
+                {
+                    break;
+                }
+            }
+            assert_eq!(copy_counts(&metrics), (1, 0, 0));
+            if !expires {
+                socket
+                    .send(tmq::Multipart::from(vec![
+                        vec![],
+                        3_u64.to_be_bytes().to_vec(),
+                        copy_payload(3., "BlockRemoved"),
+                    ]))
+                    .await
+                    .unwrap();
+            }
+            rx.recv().await.unwrap();
+            assert_eq!(copy_counts(&metrics), (0, 1, 0));
+        })
+        .await
+        .unwrap();
+        cancel.cancel();
+        listener.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn copy_lifetime_sequence_gap_clears_live_copies() {
+        live_invalidation(false).await;
+    }
+
+    #[tokio::test]
+    async fn copy_lifetime_heartbeat_expiry_clears_live_copies() {
+        live_invalidation(true).await;
     }
 }
