@@ -44,10 +44,12 @@ struct CopySeries {
 
 impl CopySeries {
     fn clear(&mut self) {
-        let count: usize = self.stores.drain().map(|(_, starts)| starts.len()).sum();
+        let count: usize = std::mem::take(&mut self.stores)
+            .into_values()
+            .map(|starts| starts.len())
+            .sum();
         self.resident.sub(count as i64);
         self.outcomes[CLEARED].inc_by(count as u64);
-        self.stores = HashMap::new();
     }
 }
 
@@ -103,7 +105,7 @@ impl CopyLifetimeTracker {
                 };
                 let group = group.map_or_else(|| "unknown".to_owned(), |g| g.to_string());
                 let rank = rank.to_string();
-                let labels = &[tier, group.as_str(), rank.as_str()];
+                let labels = &[tier, &group, &rank];
                 CopySeries {
                     stores: HashMap::new(),
                     lifetime: metrics.copy_lifetime_seconds.with_label_values(labels),
@@ -136,7 +138,7 @@ impl CopyLifetimeTracker {
                     }
                     series.resident.dec();
                     let lifetime = batch.ts - start;
-                    if lifetime >= 0.0 {
+                    if lifetime.is_finite() && lifetime >= 0.0 {
                         series.outcomes[REMOVED].inc();
                         series.lifetime.observe(lifetime);
                     } else {

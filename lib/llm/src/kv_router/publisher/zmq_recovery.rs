@@ -957,6 +957,15 @@ mod tests {
             .copies_resident
             .with_label_values(&["device", "0", "0"]);
         assert_eq!(resident.get(), 1);
+        ingest.apply(1, vec![0xff]).unwrap();
+        assert_eq!(resident.get(), 0);
+        assert_eq!(
+            metrics
+                .copy_events_total
+                .with_label_values(&["device", "0", "0", "cleared"])
+                .get(),
+            1
+        );
     }
 
     #[test]

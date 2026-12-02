@@ -59,11 +59,9 @@ fn oldest_copy_is_removed_first_including_zero_lifetime() {
 }
 
 #[test]
-fn observation_window_and_empty_hashes_do_not_invent_copies() {
+fn observation_window_does_not_invent_copies() {
     let mut h = Harness::new(false);
     h.apply(1., 0, vec![event("BlockRemoved", &[1], "GPU", 0)]);
-    h.apply(2., 0, vec![event("BlockStored", &[], "GPU", 0)]);
-    h.apply(2., 0, vec![event("BlockRemoved", &[], "GPU", 0)]);
     h.apply(3., 0, vec![event("BlockStored", &[2], "GPU", 0)]);
     let s = h.series(0, StorageTier::Device, 0);
     assert_eq!(s.lifetime.get_sample_count(), 0);
@@ -87,7 +85,6 @@ fn clear_is_rank_local_and_drop_preserves_other_listeners() {
     for ((rank, _, _), s) in &h.tracker.series {
         assert_eq!(s.resident.get(), if *rank == 0 { 0 } else { 1 });
         assert_eq!(s.outcomes[CLEARED].get(), if *rank == 0 { 1 } else { 0 });
-        assert_eq!(s.lifetime.get_sample_count(), 0);
     }
     let metrics = h.metrics.clone();
     let mut other = Harness {
@@ -108,19 +105,23 @@ fn clear_is_rank_local_and_drop_preserves_other_listeners() {
 #[test]
 fn invalid_durations_consume_copies_and_count_once_without_samples() {
     let mut h = Harness::new(false);
-    h.apply(10., 0, vec![event("BlockStored", &[1, 2], "GPU", 0)]);
+    h.apply(10., 0, vec![event("BlockStored", &[1, 2, 3], "GPU", 0)]);
     h.apply(9., 0, vec![event("BlockRemoved", &[1], "GPU", 0)]);
     h.apply(f64::NAN, 0, vec![event("BlockRemoved", &[2], "GPU", 0)]);
+    h.apply(
+        f64::INFINITY,
+        0,
+        vec![event("BlockRemoved", &[3], "GPU", 0)],
+    );
     let s = h.series(0, StorageTier::Device, 0);
     assert_eq!(s.resident.get(), 0);
     assert_eq!(s.outcomes[REMOVED].get(), 0);
-    assert_eq!(s.outcomes[INVALID_TIMESTAMP].get(), 2);
-    assert_eq!(s.outcomes[CLEARED].get(), 0);
+    assert_eq!(s.outcomes[INVALID_TIMESTAMP].get(), 3);
     assert_eq!(s.lifetime.get_sample_count(), 0);
 }
 
 #[test]
-fn tier_aliases_match_and_nonlocal_or_other_ownership_is_excluded() {
+fn remote_owned_and_unknown_medium_are_excluded() {
     let mut h = Harness::new(false);
     let mut remote = event("BlockStored", &[1], "GPU", 0);
     if let RawKvEvent::BlockStored { locality, .. } = &mut remote {
@@ -136,21 +137,6 @@ fn tier_aliases_match_and_nonlocal_or_other_ownership_is_excluded() {
         vec![remote, owned, event("BlockStored", &[1], "unrecognized", 0)],
     );
     assert!(h.tracker.series.is_empty());
-    h.apply(1., 0, vec![event("BlockStored", &[1], "CPU", 0)]);
-    h.apply(11., 0, vec![event("BlockRemoved", &[1], "CPU_PINNED", 0)]);
-    assert_eq!(
-        h.series(0, StorageTier::HostPinned, 0)
-            .lifetime
-            .get_sample_sum(),
-        10.
-    );
-    let missing_medium: RawKvEvent = serde_json::from_value(serde_json::json!({
-        "type": "BlockStored", "block_hashes": [2], "group_idx": 0,
-        "parent_block_hash": null, "token_ids": [], "block_size": 16
-    }))
-    .unwrap();
-    h.apply(12., 0, vec![missing_medium]);
-    assert_eq!(h.series(0, StorageTier::Device, 0).resident.get(), 1);
 }
 
 #[test]

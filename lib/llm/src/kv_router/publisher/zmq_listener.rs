@@ -221,7 +221,14 @@ pub(super) async fn start_zmq_listener(
                         .expect("synthetic clear event always normalizes");
                     events.push(event);
                 }
-                normalize_batch(batch, &mut normalizer, worker, &next_event_id, &mut events, &mut copy_lifetimes);
+                normalize_batch(
+                    batch,
+                    &mut normalizer,
+                    worker,
+                    &next_event_id,
+                    &mut events,
+                    &mut copy_lifetimes,
+                );
                 if !events.is_empty() {
                     let event_count = events.len() as u64;
                     if tx.send(PublisherInput::Events(events)).is_err() {
