@@ -170,7 +170,7 @@ impl KvPublisherMetrics {
                 "Experimental: reusable KV copy lifetime from engine store to remove timestamps",
                 copy_labels,
                 &[],
-                Some(prometheus::exponential_buckets(1.0, 2.0, 13).unwrap()),
+                Some(prometheus::exponential_buckets(0.125, 2.0, 18).unwrap()),
             )
             .expect("failed to create kv_copy_lifetime_seconds");
         let copies_resident = metrics

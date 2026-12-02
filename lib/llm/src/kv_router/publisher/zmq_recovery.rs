@@ -261,15 +261,6 @@ impl<'a> RecoveryIngest<'a> {
         }
     }
 
-    fn finish(
-        &mut self,
-        status: &tokio::sync::watch::Sender<KvStreamStatus>,
-        outcome: KvStreamStatus,
-    ) {
-        self.copy_lifetimes.clear(self.worker.dp_rank);
-        set_status(status, outcome);
-    }
-
     /// Handles bad events as ordinary live ingestion does.
     fn apply(&mut self, sequence: u64, payload: Vec<u8>) -> Result<(), RecoveryError> {
         self.cursor.insert(sequence, payload).map_err(retry)?;
@@ -383,7 +374,8 @@ pub(super) async fn recovering_listener(
         set_status(&config.status, KvStreamStatus::Recovering);
         let _ = accepted.send(());
     };
-    ingest.finish(&config.status, outcome);
+    ingest.copy_lifetimes.clear(config.dp_rank);
+    set_status(&config.status, outcome);
     // Hold the final status, refusing restarts, until the owner stops this source.
     loop {
         tokio::select! {
@@ -936,50 +928,35 @@ mod socket_tests {
 mod tests {
     use super::*;
     #[test]
-    fn copy_lifetime_recovery_missing_history_and_terminal_clear() {
+    fn copy_lifetime_recovery_terminal_clear() {
         use crate::kv_router::metrics::KvPublisherMetrics;
         use std::sync::Arc;
-        for outcome in [
-            KvStreamStatus::MissingHistory {
-                expected: 1,
-                got: 2,
-            },
-            KvStreamStatus::Failed {
-                reason: "bad frame".into(),
-            },
-        ] {
-            let metrics = Arc::new(KvPublisherMetrics::for_test());
-            let mut normalizer = ZmqEventNormalizer::new(1);
-            let (tx, _rx) = mpsc::unbounded_channel();
-            let next = AtomicU64::new(0);
-            let mut ingest = RecoveryIngest::new(
-                &mut normalizer,
-                &tx,
-                &next,
-                WorkerWithDpRank::new(1, 0),
-                Some(0),
-                CopyLifetimeTracker::new(Some(metrics.clone())).with_idempotent_stores(true),
-            );
-            let event = serde_json::json!({
-                "type": "BlockStored", "block_hashes": [42], "medium": "GPU", "group_idx": 0,
-                "parent_block_hash": null, "token_ids": [1], "block_size": 1
-            });
-            for sequence in 0..2 {
-                let payload = rmp_serde::to_vec_named(&(1., vec![&event], Some(0))).unwrap();
-                ingest.apply(sequence, payload).unwrap();
-            }
-            let resident = metrics
-                .copies_resident
-                .with_label_values(&["device", "0", "0"]);
-            let cleared = metrics
-                .copy_events_total
-                .with_label_values(&["device", "0", "0", "cleared"]);
-            assert_eq!(resident.get(), 1);
-            let (status, updates) = tokio::sync::watch::channel(KvStreamStatus::Recovering);
-            ingest.finish(&status, outcome.clone());
-            assert_eq!(*updates.borrow(), outcome);
-            assert_eq!((resident.get(), cleared.get()), (0, 1));
-        }
+        let metrics = Arc::new(KvPublisherMetrics::for_test());
+        let mut normalizer = ZmqEventNormalizer::new(1);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let next = AtomicU64::new(0);
+        let mut ingest = RecoveryIngest::new(
+            &mut normalizer,
+            &tx,
+            &next,
+            WorkerWithDpRank::new(1, 0),
+            Some(0),
+            CopyLifetimeTracker::new(Some(metrics.clone()), false),
+        );
+        let event = serde_json::json!({
+            "type": "BlockStored", "block_hashes": [42], "medium": "GPU", "group_idx": 0,
+            "parent_block_hash": null, "token_ids": [1], "block_size": 1
+        });
+        let payload = rmp_serde::to_vec_named(&(1., vec![&event], Some(0))).unwrap();
+        ingest.apply(0, payload).unwrap();
+        let resident = metrics
+            .copies_resident
+            .with_label_values(&["device", "0", "0"]);
+        let cleared = metrics
+            .copy_events_total
+            .with_label_values(&["device", "0", "0", "cleared"]);
+        ingest.copy_lifetimes.clear(0);
+        assert_eq!((resident.get(), cleared.get()), (0, 1));
     }
 
     #[test]

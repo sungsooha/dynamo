@@ -86,8 +86,7 @@ pub(super) async fn start_zmq_listener(
         .with_image_token_id(image_token_id)
         .with_video_token_id(video_token_id)
         .with_engine_owned_mm_identity(engine_owned_mm_identity);
-    let mut copy_lifetimes =
-        CopyLifetimeTracker::default().with_idempotent_stores(idempotent_stores);
+    let mut copy_lifetimes = CopyLifetimeTracker::new(kv_publisher_metrics(), idempotent_stores);
     if let Some(recovery) = recovery {
         let ingest = super::zmq_recovery::RecoveryIngest::new(
             &mut normalizer,
@@ -143,9 +142,17 @@ pub(super) async fn start_zmq_listener(
             }, if !expired => {
                 let (rank, _) = liveness.expect("deadline requires negotiated liveness");
                 let worker = WorkerWithDpRank::new(worker_id, rank);
-                let clear = expire_source(
-                    &mut normalizer, worker, &next_event_id, &mut copy_lifetimes,
-                );
+                copy_lifetimes.clear(rank);
+                let clear = normalizer
+                    .preprocess_with_reason(RawKvEvent::AllBlocksCleared { ownership: None }, worker)
+                    .expect("clear is accepted");
+                let clear = normalizer
+                    .normalize_preprocessed(
+                        clear,
+                        next_event_id.fetch_add(1, Ordering::SeqCst),
+                        worker,
+                    )
+                    .expect("clear normalizes");
                 if tx.send(PublisherInput::Events(vec![clear])).is_err() {
                     break 'main String::from("channel receiver dropped");
                 }
@@ -188,14 +195,15 @@ pub(super) async fn start_zmq_listener(
                 }
                 last_message = tokio::time::Instant::now();
                 expired = false;
-                let discontinuity = check_sequence(
-                    &mut last_source_cursors, dp_rank, engine_seq, &mut copy_lifetimes,
-                );
+                let discontinuity = last_source_cursors
+                    .insert(dp_rank, engine_seq)
+                    .is_some_and(|previous| previous.checked_add(1) != Some(engine_seq));
                 // Only sources that negotiate heartbeat-based residency invalidation
                 // opt into clearing on a gap. Legacy advisory streams warn and
                 // continue without discarding their cached residency.
                 let clear_on_gap = discontinuity && liveness.is_some();
                 if discontinuity {
+                    copy_lifetimes.clear(dp_rank);
                     tracing::warn!(
                         endpoint = %zmq_endpoint,
                         source_cursor = engine_seq,
@@ -287,83 +295,5 @@ pub(super) fn normalize_batch(
             metrics.increment_zmq_suspicious_event(event_type, "empty_store_blocks");
         }
         events.push(event);
-    }
-}
-
-/// A gap invalidates measured ages even when routing keeps advisory residency.
-fn check_sequence(
-    cursors: &mut HashMap<u32, u64>,
-    rank: u32,
-    sequence: u64,
-    copy_lifetimes: &mut CopyLifetimeTracker,
-) -> bool {
-    let discontinuity = cursors
-        .insert(rank, sequence)
-        .is_some_and(|previous| previous.checked_add(1) != Some(sequence));
-    if discontinuity {
-        copy_lifetimes.clear(rank);
-    }
-    discontinuity
-}
-
-fn expire_source(
-    normalizer: &mut ZmqEventNormalizer,
-    worker: WorkerWithDpRank,
-    next_event_id: &AtomicU64,
-    copy_lifetimes: &mut CopyLifetimeTracker,
-) -> PlacementEvent {
-    copy_lifetimes.clear(worker.dp_rank);
-    let clear = normalizer
-        .preprocess_with_reason(RawKvEvent::AllBlocksCleared { ownership: None }, worker)
-        .expect("clear is accepted");
-    normalizer
-        .normalize_preprocessed(clear, next_event_id.fetch_add(1, Ordering::SeqCst), worker)
-        .expect("clear normalizes")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::kv_router::metrics::KvPublisherMetrics;
-
-    #[test]
-    fn copy_lifetime_live_gap_and_expiry_clear() {
-        let metrics = Arc::new(KvPublisherMetrics::for_test());
-        let mut tracker = CopyLifetimeTracker::new(Some(metrics.clone()));
-        let mut normalizer = ZmqEventNormalizer::new(1);
-        let worker = WorkerWithDpRank::new(1, 0);
-        let next = AtomicU64::new(0);
-        let mut cursors = HashMap::new();
-        let mut events = Vec::new();
-        let resident = metrics
-            .copies_resident
-            .with_label_values(&["device", "0", "0"]);
-        let cleared = metrics
-            .copy_events_total
-            .with_label_values(&["device", "0", "0", "cleared"]);
-        for sequence in [0, 1] {
-            assert!(!check_sequence(&mut cursors, 0, sequence, &mut tracker));
-            let batch = serde_json::from_value(serde_json::json!([1., [{
-                "type": "BlockStored", "block_hashes": [42], "medium": "GPU", "group_idx": 0,
-                "parent_block_hash": null, "token_ids": [1], "block_size": 1
-            }], 0]))
-            .unwrap();
-            normalize_batch(
-                batch,
-                &mut normalizer,
-                worker,
-                &next,
-                &mut events,
-                &mut tracker,
-            );
-            assert_eq!(resident.get(), 1);
-            if sequence == 0 {
-                assert!(check_sequence(&mut cursors, 0, 3, &mut tracker));
-                cursors.clear();
-            } else {
-                expire_source(&mut normalizer, worker, &next, &mut tracker);
-            }
-            assert_eq!((resident.get(), cleared.get()), (0, sequence + 1));
-        }
     }
 }

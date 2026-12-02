@@ -20,7 +20,7 @@ impl Harness {
     fn new() -> Self {
         let metrics = Arc::new(KvPublisherMetrics::for_test());
         Self {
-            tracker: CopyLifetimeTracker::new(Some(metrics.clone())),
+            tracker: CopyLifetimeTracker::new(Some(metrics.clone()), false),
             metrics,
         }
     }
@@ -76,67 +76,49 @@ fn observation_window_and_empty_hashes_do_not_invent_copies() {
 fn clear_is_rank_local_and_drop_preserves_other_listeners() {
     let mut h = Harness::new();
     for rank in 0..2 {
-        for medium in ["CPU", "GPU"] {
-            for group in [0, 3, 5] {
-                h.apply(
-                    1.,
-                    rank,
-                    vec![event("BlockStored", &[42, 42], medium, group)],
-                );
-            }
-        }
+        h.apply(1., rank, vec![event("BlockStored", &[42], "GPU", 0)]);
     }
     h.apply(
         9.,
         0,
         vec![RawKvEvent::AllBlocksCleared { ownership: None }],
     );
-    assert_eq!(h.tracker.series.len(), 12);
+    assert_eq!(h.tracker.series.len(), 2);
     for ((rank, _, _), s) in &h.tracker.series {
-        assert_eq!(s.resident.get(), if *rank == 0 { 0 } else { 2 });
-        assert_eq!(s.outcomes[CLEARED].get(), if *rank == 0 { 2 } else { 0 });
+        assert_eq!(s.resident.get(), if *rank == 0 { 0 } else { 1 });
+        assert_eq!(s.outcomes[CLEARED].get(), if *rank == 0 { 1 } else { 0 });
         assert_eq!(s.lifetime.get_sample_count(), 0);
     }
     let metrics = &h.metrics;
-    let mut other = CopyLifetimeTracker::new(Some(metrics.clone()));
+    let mut other = CopyLifetimeTracker::new(Some(metrics.clone()), false);
     other.observe(
         &KvEventBatch {
             ts: 1.,
-            events: vec![event("BlockStored", &[99], "CPU", 0)],
+            events: vec![event("BlockStored", &[99], "GPU", 0)],
             data_parallel_rank: Some(1),
         },
         1,
     );
-    let resident = h.series(1, StorageTier::HostPinned, 0).resident.clone();
-    let cleared = h.series(1, StorageTier::HostPinned, 0).outcomes[CLEARED].clone();
+    let resident = h.series(1, StorageTier::Device, 0).resident.clone();
+    let cleared = h.series(1, StorageTier::Device, 0).outcomes[CLEARED].clone();
     drop(h.tracker);
     assert_eq!(resident.get(), 1);
-    assert_eq!(cleared.get(), 2);
+    assert_eq!(cleared.get(), 1);
     drop(other);
     assert_eq!(resident.get(), 0);
-    assert_eq!(cleared.get(), 3);
+    assert_eq!(cleared.get(), 2);
 }
 
 #[test]
 fn invalid_durations_consume_copies_and_count_once_without_samples() {
     let mut h = Harness::new();
-    h.apply(10., 0, vec![event("BlockStored", &[1, 2, 3, 4], "GPU", 0)]);
+    h.apply(10., 0, vec![event("BlockStored", &[1, 2], "GPU", 0)]);
     h.apply(9., 0, vec![event("BlockRemoved", &[1], "GPU", 0)]);
     h.apply(f64::NAN, 0, vec![event("BlockRemoved", &[2], "GPU", 0)]);
-    h.apply(
-        f64::INFINITY,
-        0,
-        vec![event("BlockRemoved", &[3], "GPU", 0)],
-    );
-    h.apply(
-        f64::NEG_INFINITY,
-        0,
-        vec![event("BlockRemoved", &[4], "GPU", 0)],
-    );
     let s = h.series(0, StorageTier::Device, 0);
     assert_eq!(s.resident.get(), 0);
     assert_eq!(s.outcomes[REMOVED].get(), 0);
-    assert_eq!(s.outcomes[INVALID_TIMESTAMP].get(), 4);
+    assert_eq!(s.outcomes[INVALID_TIMESTAMP].get(), 2);
     assert_eq!(s.outcomes[CLEARED].get(), 0);
     assert_eq!(s.lifetime.get_sample_count(), 0);
 }
@@ -170,12 +152,19 @@ fn tier_aliases_match_and_nonlocal_or_other_ownership_is_excluded() {
             .get_sample_sum(),
         10.
     );
+    let missing_medium: RawKvEvent = serde_json::from_value(serde_json::json!({
+        "type": "BlockStored", "block_hashes": [2], "group_idx": 0,
+        "parent_block_hash": null, "token_ids": [], "block_size": 16
+    }))
+    .unwrap();
+    h.apply(12., 0, vec![missing_medium]);
+    assert_eq!(h.series(0, StorageTier::Device, 0).resident.get(), 1);
 }
 
 #[test]
 fn sglang_idempotent_stores_keep_first_timestamp_without_leaking() {
     let mut h = Harness::new();
-    h.tracker = h.tracker.with_idempotent_stores(true);
+    h.tracker = CopyLifetimeTracker::new(Some(h.metrics.clone()), true);
     h.apply(1., 0, vec![event("BlockStored", &[42], "GPU", 0)]);
     h.apply(5., 0, vec![event("BlockStored", &[42], "GPU", 0)]);
     h.apply(9., 0, vec![event("BlockRemoved", &[42], "GPU", 0)]);

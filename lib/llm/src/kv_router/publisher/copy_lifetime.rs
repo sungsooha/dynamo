@@ -11,7 +11,7 @@ use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_events::zmq_wire::{KvEventBatch, KvEventOwnership, Locality, RawKvEvent};
 use prometheus::{Histogram, IntCounter, IntGauge};
 
-use crate::kv_router::metrics::{KvPublisherMetrics, kv_publisher_metrics};
+use crate::kv_router::metrics::KvPublisherMetrics;
 
 const STORED: usize = 0;
 const REMOVED: usize = 1;
@@ -48,24 +48,13 @@ impl CopySeries {
     }
 }
 
-impl Default for CopyLifetimeTracker {
-    fn default() -> Self {
-        Self::new(kv_publisher_metrics())
-    }
-}
-
 impl CopyLifetimeTracker {
-    pub(super) fn new(metrics: Option<Arc<KvPublisherMetrics>>) -> Self {
+    pub(super) fn new(metrics: Option<Arc<KvPublisherMetrics>>, idempotent_stores: bool) -> Self {
         Self {
             metrics,
-            idempotent_stores: false,
+            idempotent_stores,
             series: HashMap::new(),
         }
-    }
-
-    pub(super) fn with_idempotent_stores(mut self, idempotent_stores: bool) -> Self {
-        self.idempotent_stores = idempotent_stores;
-        self
     }
 
     pub(super) fn observe(&mut self, batch: &KvEventBatch, rank: u32) {
