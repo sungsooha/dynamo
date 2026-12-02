@@ -12,15 +12,16 @@ fn event(kind: &str, hashes: &[u64], medium: &str, group: u32) -> RawKvEvent {
 }
 
 struct Harness {
-    metrics: KvPublisherMetrics,
+    metrics: Arc<KvPublisherMetrics>,
     tracker: CopyLifetimeTracker,
 }
 
 impl Harness {
     fn new() -> Self {
+        let metrics = Arc::new(KvPublisherMetrics::for_test());
         Self {
-            metrics: KvPublisherMetrics::for_test(),
-            tracker: CopyLifetimeTracker::default(),
+            tracker: CopyLifetimeTracker::new(Some(metrics.clone())),
+            metrics,
         }
     }
     fn apply(&mut self, ts: f64, rank: u32, events: Vec<RawKvEvent>) {
@@ -29,7 +30,7 @@ impl Harness {
             events,
             data_parallel_rank: Some(rank as i32),
         };
-        self.tracker.observe(&batch, rank, &self.metrics);
+        self.tracker.observe(&batch, rank);
     }
     fn series(&self, rank: u32, tier: StorageTier, group: u32) -> &CopySeries {
         &self.tracker.series[&(rank, tier, Some(group))]
@@ -97,7 +98,7 @@ fn clear_is_rank_local_and_drop_preserves_other_listeners() {
         assert_eq!(s.lifetime.get_sample_count(), 0);
     }
     let metrics = &h.metrics;
-    let mut other = CopyLifetimeTracker::default();
+    let mut other = CopyLifetimeTracker::new(Some(metrics.clone()));
     other.observe(
         &KvEventBatch {
             ts: 1.,
@@ -105,7 +106,6 @@ fn clear_is_rank_local_and_drop_preserves_other_listeners() {
             data_parallel_rank: Some(1),
         },
         1,
-        metrics,
     );
     let resident = h.series(1, StorageTier::HostPinned, 0).resident.clone();
     let cleared = h.series(1, StorageTier::HostPinned, 0).outcomes[CLEARED].clone();
@@ -118,15 +118,25 @@ fn clear_is_rank_local_and_drop_preserves_other_listeners() {
 }
 
 #[test]
-fn negative_and_nan_durations_consume_copies_without_samples() {
+fn invalid_durations_consume_copies_and_count_once_without_samples() {
     let mut h = Harness::new();
-    h.apply(10., 0, vec![event("BlockStored", &[1, 2], "GPU", 0)]);
+    h.apply(10., 0, vec![event("BlockStored", &[1, 2, 3, 4], "GPU", 0)]);
     h.apply(9., 0, vec![event("BlockRemoved", &[1], "GPU", 0)]);
     h.apply(f64::NAN, 0, vec![event("BlockRemoved", &[2], "GPU", 0)]);
+    h.apply(
+        f64::INFINITY,
+        0,
+        vec![event("BlockRemoved", &[3], "GPU", 0)],
+    );
+    h.apply(
+        f64::NEG_INFINITY,
+        0,
+        vec![event("BlockRemoved", &[4], "GPU", 0)],
+    );
     let s = h.series(0, StorageTier::Device, 0);
     assert_eq!(s.resident.get(), 0);
-    assert_eq!(s.outcomes[REMOVED].get(), 2);
-    assert_eq!(s.outcomes[INVALID_TIMESTAMP].get(), 2);
+    assert_eq!(s.outcomes[REMOVED].get(), 0);
+    assert_eq!(s.outcomes[INVALID_TIMESTAMP].get(), 4);
     assert_eq!(s.outcomes[CLEARED].get(), 0);
     assert_eq!(s.lifetime.get_sample_count(), 0);
 }
@@ -160,4 +170,25 @@ fn tier_aliases_match_and_nonlocal_or_other_ownership_is_excluded() {
             .get_sample_sum(),
         10.
     );
+}
+
+#[test]
+fn sglang_idempotent_stores_keep_first_timestamp_without_leaking() {
+    let mut h = Harness::new();
+    h.tracker = h.tracker.with_idempotent_stores(true);
+    h.apply(1., 0, vec![event("BlockStored", &[42], "GPU", 0)]);
+    h.apply(5., 0, vec![event("BlockStored", &[42], "GPU", 0)]);
+    h.apply(9., 0, vec![event("BlockRemoved", &[42], "GPU", 0)]);
+    let s = h.series(0, StorageTier::Device, 0);
+    assert_eq!(s.lifetime.get_sample_count(), 1);
+    assert_eq!(s.lifetime.get_sample_sum(), 8.);
+    assert_eq!(s.resident.get(), 0);
+    assert!(s.stores.is_empty());
+    assert_eq!(s.outcomes[STORED].get(), 1);
+    h.apply(100., 0, vec![event("BlockStored", &[42], "GPU", 0)]);
+    h.apply(101., 0, vec![event("BlockRemoved", &[42], "GPU", 0)]);
+    let s = h.series(0, StorageTier::Device, 0);
+    assert_eq!(s.lifetime.get_sample_count(), 2);
+    assert_eq!(s.lifetime.get_sample_sum(), 9.);
+    assert_eq!(s.resident.get(), 0);
 }

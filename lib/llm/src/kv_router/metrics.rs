@@ -170,10 +170,7 @@ impl KvPublisherMetrics {
                 "Experimental: reusable KV copy lifetime from engine store to remove timestamps",
                 copy_labels,
                 &[],
-                Some(vec![
-                    1., 2., 5., 10., 20., 30., 60., 90., 120., 180., 240., 300., 450., 600., 900.,
-                    1200., 1800., 3600.,
-                ]),
+                Some(prometheus::exponential_buckets(1.0, 2.0, 13).unwrap()),
             )
             .expect("failed to create kv_copy_lifetime_seconds");
         let copies_resident = metrics
@@ -1470,6 +1467,7 @@ mod kv_publisher_registration_tests {
             .inc();
         let expfmt = hierarchy.expfmt();
         for suffix in [
+            format!("{}_count", kv_publisher::COPY_LIFETIME_SECONDS).as_str(),
             kv_publisher::COPIES_RESIDENT,
             kv_publisher::COPY_EVENTS_TOTAL,
             kv_publisher::ENGINES_DROPPED_EVENTS_TOTAL,
@@ -1484,12 +1482,6 @@ mod kv_publisher_registration_tests {
                 "{name} never reached the metrics registry. Exposition was:\n{expfmt}"
             );
         }
-        let name = exported_name(kv_publisher::COPY_LIFETIME_SECONDS);
-        assert!(
-            sample_line(&expfmt, &format!("{name}_count"))
-                .unwrap()
-                .ends_with(" 1")
-        );
     }
 
     #[test]

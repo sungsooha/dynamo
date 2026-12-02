@@ -170,7 +170,7 @@ impl KvEventSource {
                 expected_rank,
                 liveness,
                 engine_owned_mm_identity,
-                idempotent_stores: _,
+                idempotent_stores,
                 recovery,
             } => {
                 anyhow::ensure!(
@@ -195,8 +195,8 @@ impl KvEventSource {
                             expected_rank,
                             liveness,
                             engine_owned_mm_identity,
+                            idempotent_stores,
                             recovery,
-                            crate::kv_router::metrics::kv_publisher_metrics(),
                         ));
                 let listener_abort_handle = listener_handle.abort_handle();
                 let supervisor_handle =

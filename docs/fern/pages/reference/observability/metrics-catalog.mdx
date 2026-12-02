@@ -360,15 +360,13 @@ Workers that publish KV cache events to the router: vLLM and SGLang with `--kv-e
 | `dynamo_component_kv_publisher_zmq_filtered_events_total` | counter | `event_type`, `reason` | KV events filtered out before conversion. | |
 | `dynamo_component_kv_publisher_zmq_conversion_issues_total` | counter | `event_type`, `reason` | KV events dropped because they could not be converted. | |
 | `dynamo_component_kv_publisher_zmq_suspicious_events_total` | counter | `event_type`, `reason` | Suspicious KV events that were still forwarded. | |
-| `dynamo_component_kv_copy_lifetime_seconds` | histogram | `storage_tier`, `cache_group`, `dp_rank` | Reusable KV copy lifetime from engine store to remove timestamps, before routing filters. | Experimental |
-| `dynamo_component_kv_copies_resident` | gauge | `storage_tier`, `cache_group`, `dp_rank` | Observed reusable copies stored and not yet removed. | Experimental |
-| `dynamo_component_kv_copy_events_total` | counter | `storage_tier`, `cache_group`, `dp_rank`, `outcome` | Copy accounting outcomes. | Experimental |
+| `dynamo_component_kv_copy_lifetime_seconds` | histogram | `storage_tier`, `cache_group`, `dp_rank` | Finite, nonnegative reusable KV copy lifetime from engine store to remove timestamps. Unmatched removes and resident copies give no sample. | Experimental |
+| `dynamo_component_kv_copies_resident` | gauge | `storage_tier`, `cache_group`, `dp_rank` | Observed reusable copies stored and not yet removed. Tracking uses roughly 80 bytes or more per live hash plus queued timestamps, and retains peak map capacity until listener shutdown. | Experimental |
+| `dynamo_component_kv_copy_events_total` | counter | `storage_tier`, `cache_group`, `dp_rank`, `outcome` | Exclusive outcomes: `stored`, `removed`, `removed_without_store`, `cleared`, or `invalid_timestamp`. Invalid durations consume the copy without a sample. | Experimental |
 | `dynamo_component_worker_prefill_completion_enqueue_failures_total` | counter | `reason` | Prefill-completion events dropped because the local publish queue was full or closed. vLLM, SGLang, and TensorRT-LLM aggregated and decode workers only, whether or not they publish KV events. | |
 
-Copy metrics use worker-local framework ZMQ events, including recovery; removals pair with the oldest live store of the same hash, rank, tier, and group. Use incremental reporting; unmatched removals and resident copies produce no lifetime sample.
-`storage_tier` is `device` (also the missing-medium default), `host_pinned`, `disk`, or `external`; unknown media and non-local or cache-owner events are excluded. `cache_group` is the engine group or `unknown`; each group multiplies the series count.
-`outcome` is `stored`, `removed`, `removed_without_store`, `cleared`, or `invalid_timestamp`; negative or NaN durations consume the copy but produce no sample. Empty hash lists count nothing.
-Rank-local clears, sequence gaps, heartbeat expiry, terminal recovery failures, and listener shutdown count live copies as `cleared` and record no lifetime.
+Copy metrics use worker-local framework ZMQ events, including recovery, before routing filters. Use incremental reporting: removals pair with the oldest live store of the same hash, rank, tier, and group; idempotent sources such as SGLang keep the first store. Clears, gaps, heartbeat expiry, terminal recovery failures, and shutdown count live copies as `cleared` without sampling lifetimes.
+`storage_tier` is `device` (the missing-medium default), `host_pinned`, `disk`, or `external`; unknown media and non-local or cache-owner events are excluded. `cache_group` is the engine group or `unknown`. Negative or nonfinite durations count only as `invalid_timestamp`; empty hash lists count nothing.
 
 ### Engine State
 

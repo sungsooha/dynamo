@@ -2,15 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Worker-local accounting before the routing normalizer drops groups and tiers.
-//! Incremental reports are required: another store of a live hash is another copy.
+//! Incremental reports count copies; idempotent sources only announce residency.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_events::zmq_wire::{KvEventBatch, KvEventOwnership, Locality, RawKvEvent};
 use prometheus::{Histogram, IntCounter, IntGauge};
 
-use crate::kv_router::metrics::KvPublisherMetrics;
+use crate::kv_router::metrics::{KvPublisherMetrics, kv_publisher_metrics};
 
 const STORED: usize = 0;
 const REMOVED: usize = 1;
@@ -26,8 +27,9 @@ const OUTCOMES: [&str; 5] = [
     "invalid_timestamp",
 ];
 
-#[derive(Default)]
 pub(super) struct CopyLifetimeTracker {
+    metrics: Option<Arc<KvPublisherMetrics>>,
+    idempotent_stores: bool,
     series: HashMap<(u32, StorageTier, Option<u32>), CopySeries>,
 }
 
@@ -40,20 +42,36 @@ struct CopySeries {
 
 impl CopySeries {
     fn clear(&mut self) {
-        let count: usize = self.stores.values().map(VecDeque::len).sum();
-        self.stores = HashMap::new();
+        let count: usize = self.stores.drain().map(|(_, starts)| starts.len()).sum();
         self.resident.sub(count as i64);
         self.outcomes[CLEARED].inc_by(count as u64);
     }
 }
 
+impl Default for CopyLifetimeTracker {
+    fn default() -> Self {
+        Self::new(kv_publisher_metrics())
+    }
+}
+
 impl CopyLifetimeTracker {
-    pub(super) fn observe(
-        &mut self,
-        batch: &KvEventBatch,
-        rank: u32,
-        metrics: &KvPublisherMetrics,
-    ) {
+    pub(super) fn new(metrics: Option<Arc<KvPublisherMetrics>>) -> Self {
+        Self {
+            metrics,
+            idempotent_stores: false,
+            series: HashMap::new(),
+        }
+    }
+
+    pub(super) fn with_idempotent_stores(mut self, idempotent_stores: bool) -> Self {
+        self.idempotent_stores = idempotent_stores;
+        self
+    }
+
+    pub(super) fn observe(&mut self, batch: &KvEventBatch, rank: u32) {
+        let Some(metrics) = self.metrics.clone() else {
+            return;
+        };
         for event in &batch.events {
             // Cache-owner placements have a different lifetime domain. Do not
             // pair them with framework stores that happen to use the same hash.
@@ -112,7 +130,11 @@ impl CopyLifetimeTracker {
             for hash in hashes {
                 let hash = hash.into_u64();
                 if stored {
-                    series.stores.entry(hash).or_default().push_back(batch.ts);
+                    let starts = series.stores.entry(hash).or_default();
+                    if self.idempotent_stores && !starts.is_empty() {
+                        continue;
+                    }
+                    starts.push_back(batch.ts);
                     series.resident.inc();
                     series.outcomes[STORED].inc();
                 } else {
@@ -125,9 +147,9 @@ impl CopyLifetimeTracker {
                         series.stores.remove(&hash);
                     }
                     series.resident.dec();
-                    series.outcomes[REMOVED].inc();
                     let lifetime = batch.ts - start;
-                    if lifetime >= 0.0 {
+                    if lifetime.is_finite() && lifetime >= 0.0 {
+                        series.outcomes[REMOVED].inc();
                         series.lifetime.observe(lifetime);
                     } else {
                         series.outcomes[INVALID_TIMESTAMP].inc();
