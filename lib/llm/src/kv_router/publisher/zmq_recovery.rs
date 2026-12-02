@@ -268,7 +268,10 @@ impl<'a> RecoveryIngest<'a> {
             self.cursor.bytes -= payload.len();
             let sequence = self.cursor.next;
             match decode_event_batch(&payload) {
-                Err(error) => tracing::warn!(%error, sequence, "Failed to decode ZMQ KV batch"),
+                Err(error) => {
+                    tracing::warn!(%error, sequence, "Failed to decode ZMQ KV batch");
+                    self.copy_lifetimes.clear(self.worker.dp_rank);
+                }
                 Ok(batch) if is_mismatched_rank(batch.data_parallel_rank, self.expected_rank) => {
                     tracing::warn!(
                         sequence,
@@ -927,10 +930,11 @@ mod socket_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kv_router::metrics::KvPublisherMetrics;
+    use std::sync::Arc;
+
     #[test]
-    fn copy_lifetime_recovery_terminal_clear() {
-        use crate::kv_router::metrics::KvPublisherMetrics;
-        use std::sync::Arc;
+    fn recovery_ingest_feeds_copy_tracker() {
         let metrics = Arc::new(KvPublisherMetrics::for_test());
         let mut normalizer = ZmqEventNormalizer::new(1);
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -952,11 +956,7 @@ mod tests {
         let resident = metrics
             .copies_resident
             .with_label_values(&["device", "0", "0"]);
-        let cleared = metrics
-            .copy_events_total
-            .with_label_values(&["device", "0", "0", "cleared"]);
-        ingest.copy_lifetimes.clear(0);
-        assert_eq!((resident.get(), cleared.get()), (0, 1));
+        assert_eq!(resident.get(), 1);
     }
 
     #[test]

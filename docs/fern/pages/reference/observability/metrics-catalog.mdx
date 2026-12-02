@@ -365,7 +365,7 @@ Workers that publish KV cache events to the router: vLLM and SGLang with `--kv-e
 | `dynamo_component_kv_copy_events_total` | counter | `storage_tier`, `cache_group`, `dp_rank`, `outcome` | Copy accounting by `outcome`: `stored`, `removed`, `removed_without_store`, `cleared`, `invalid_timestamp`. | Experimental |
 | `dynamo_component_worker_prefill_completion_enqueue_failures_total` | counter | `reason` | Prefill-completion events dropped because the local publish queue was full or closed. vLLM, SGLang, and TensorRT-LLM aggregated and decode workers only, whether or not they publish KV events. | |
 
-Copy metrics use worker-local framework ZMQ events, including recovery, before routing filters. Removals pair with the oldest live store of the same hash, rank, tier, and group; idempotent sources keep the first store. Clear events, gaps, heartbeat expiry, terminal recovery failures, and shutdown count live copies as `cleared` without sampling lifetimes, and `AllBlocksCleared` clears every tier of the rank as routing does. Tiers are `device` (the missing-medium default), `host_pinned`, `disk`, and `external`; unknown media and non-local or cache-owner events are excluded.
+Copy metrics come from worker-local framework ZMQ events, before routing filters. Polling publishers, push sources, the mocker, and an external state agent do not use this listener and produce none of these metrics. A removal pairs with the oldest live store of the same block. Clears, event gaps, heartbeat expiry, recovery failure, and shutdown count live copies as `cleared` without recording a lifetime. Tiers are `device`, `host_pinned`, `disk`, and `external`.
 
 ### Engine State
 

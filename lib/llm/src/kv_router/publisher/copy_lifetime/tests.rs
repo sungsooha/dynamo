@@ -17,10 +17,10 @@ struct Harness {
 }
 
 impl Harness {
-    fn new() -> Self {
+    fn new(idempotent: bool) -> Self {
         let metrics = Arc::new(KvPublisherMetrics::for_test());
         Self {
-            tracker: CopyLifetimeTracker::new(Some(metrics.clone()), false),
+            tracker: CopyLifetimeTracker::new(Some(metrics.clone()), idempotent),
             metrics,
         }
     }
@@ -39,7 +39,7 @@ impl Harness {
 
 #[test]
 fn oldest_copy_is_removed_first_including_zero_lifetime() {
-    let mut h = Harness::new();
+    let mut h = Harness::new(false);
     h.apply(1., 0, vec![event("BlockStored", &[42], "GPU", 0)]);
     h.apply(4., 0, vec![event("BlockStored", &[42], "GPU", 0)]);
     h.apply(11., 0, vec![event("BlockRemoved", &[42], "GPU", 0)]);
@@ -60,7 +60,7 @@ fn oldest_copy_is_removed_first_including_zero_lifetime() {
 
 #[test]
 fn observation_window_and_empty_hashes_do_not_invent_copies() {
-    let mut h = Harness::new();
+    let mut h = Harness::new(false);
     h.apply(1., 0, vec![event("BlockRemoved", &[1], "GPU", 0)]);
     h.apply(2., 0, vec![event("BlockStored", &[], "GPU", 0)]);
     h.apply(2., 0, vec![event("BlockRemoved", &[], "GPU", 0)]);
@@ -74,7 +74,7 @@ fn observation_window_and_empty_hashes_do_not_invent_copies() {
 
 #[test]
 fn clear_is_rank_local_and_drop_preserves_other_listeners() {
-    let mut h = Harness::new();
+    let mut h = Harness::new(false);
     for rank in 0..2 {
         h.apply(1., rank, vec![event("BlockStored", &[42], "GPU", 0)]);
     }
@@ -89,16 +89,12 @@ fn clear_is_rank_local_and_drop_preserves_other_listeners() {
         assert_eq!(s.outcomes[CLEARED].get(), if *rank == 0 { 1 } else { 0 });
         assert_eq!(s.lifetime.get_sample_count(), 0);
     }
-    let metrics = &h.metrics;
-    let mut other = CopyLifetimeTracker::new(Some(metrics.clone()), false);
-    other.observe(
-        &KvEventBatch {
-            ts: 1.,
-            events: vec![event("BlockStored", &[99], "GPU", 0)],
-            data_parallel_rank: Some(1),
-        },
-        1,
-    );
+    let metrics = h.metrics.clone();
+    let mut other = Harness {
+        metrics: metrics.clone(),
+        tracker: CopyLifetimeTracker::new(Some(metrics), false),
+    };
+    other.apply(1., 1, vec![event("BlockStored", &[99], "GPU", 0)]);
     let resident = h.series(1, StorageTier::Device, 0).resident.clone();
     let cleared = h.series(1, StorageTier::Device, 0).outcomes[CLEARED].clone();
     drop(h.tracker);
@@ -111,7 +107,7 @@ fn clear_is_rank_local_and_drop_preserves_other_listeners() {
 
 #[test]
 fn invalid_durations_consume_copies_and_count_once_without_samples() {
-    let mut h = Harness::new();
+    let mut h = Harness::new(false);
     h.apply(10., 0, vec![event("BlockStored", &[1, 2], "GPU", 0)]);
     h.apply(9., 0, vec![event("BlockRemoved", &[1], "GPU", 0)]);
     h.apply(f64::NAN, 0, vec![event("BlockRemoved", &[2], "GPU", 0)]);
@@ -125,7 +121,7 @@ fn invalid_durations_consume_copies_and_count_once_without_samples() {
 
 #[test]
 fn tier_aliases_match_and_nonlocal_or_other_ownership_is_excluded() {
-    let mut h = Harness::new();
+    let mut h = Harness::new(false);
     let mut remote = event("BlockStored", &[1], "GPU", 0);
     if let RawKvEvent::BlockStored { locality, .. } = &mut remote {
         *locality = Some(Locality::Remote);
@@ -140,11 +136,7 @@ fn tier_aliases_match_and_nonlocal_or_other_ownership_is_excluded() {
         vec![remote, owned, event("BlockStored", &[1], "unrecognized", 0)],
     );
     assert!(h.tracker.series.is_empty());
-    let mut local = event("BlockStored", &[1], "CPU", 0);
-    if let RawKvEvent::BlockStored { locality, .. } = &mut local {
-        *locality = Some(Locality::Local);
-    }
-    h.apply(1., 0, vec![local]);
+    h.apply(1., 0, vec![event("BlockStored", &[1], "CPU", 0)]);
     h.apply(11., 0, vec![event("BlockRemoved", &[1], "CPU_PINNED", 0)]);
     assert_eq!(
         h.series(0, StorageTier::HostPinned, 0)
@@ -163,8 +155,7 @@ fn tier_aliases_match_and_nonlocal_or_other_ownership_is_excluded() {
 
 #[test]
 fn sglang_idempotent_stores_keep_first_timestamp_without_leaking() {
-    let mut h = Harness::new();
-    h.tracker = CopyLifetimeTracker::new(Some(h.metrics.clone()), true);
+    let mut h = Harness::new(true);
     h.apply(1., 0, vec![event("BlockStored", &[42], "GPU", 0)]);
     h.apply(5., 0, vec![event("BlockStored", &[42], "GPU", 0)]);
     h.apply(9., 0, vec![event("BlockRemoved", &[42], "GPU", 0)]);

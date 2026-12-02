@@ -143,16 +143,12 @@ pub(super) async fn start_zmq_listener(
                 let (rank, _) = liveness.expect("deadline requires negotiated liveness");
                 let worker = WorkerWithDpRank::new(worker_id, rank);
                 copy_lifetimes.clear(rank);
-                let clear = normalizer
-                    .preprocess_with_reason(RawKvEvent::AllBlocksCleared { ownership: None }, worker)
-                    .expect("clear is accepted");
-                let clear = normalizer
-                    .normalize_preprocessed(
-                        clear,
-                        next_event_id.fetch_add(1, Ordering::SeqCst),
-                        worker,
-                    )
-                    .expect("clear normalizes");
+                let clear = normalizer.preprocess_with_reason(
+                    RawKvEvent::AllBlocksCleared { ownership: None }, worker
+                ).expect("clear is accepted");
+                let clear = normalizer.normalize_preprocessed(
+                    clear, next_event_id.fetch_add(1, Ordering::SeqCst), worker
+                ).expect("clear normalizes");
                 if tx.send(PublisherInput::Events(vec![clear])).is_err() {
                     break 'main String::from("channel receiver dropped");
                 }
@@ -225,10 +221,7 @@ pub(super) async fn start_zmq_listener(
                         .expect("synthetic clear event always normalizes");
                     events.push(event);
                 }
-                normalize_batch(
-                    batch, &mut normalizer, worker, &next_event_id, &mut events,
-                    &mut copy_lifetimes,
-                );
+                normalize_batch(batch, &mut normalizer, worker, &next_event_id, &mut events, &mut copy_lifetimes);
                 if !events.is_empty() {
                     let event_count = events.len() as u64;
                     if tx.send(PublisherInput::Events(events)).is_err() {

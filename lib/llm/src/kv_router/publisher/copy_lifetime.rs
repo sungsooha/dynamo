@@ -8,7 +8,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use dynamo_kv_events::residency::StorageTier;
-use dynamo_kv_events::zmq_wire::{KvEventBatch, KvEventOwnership, Locality, RawKvEvent};
+use dynamo_kv_events::zmq_wire::{
+    KvEventBatch, KvEventOwnership, Locality, RawKvEvent, storage_tier_of,
+};
 use prometheus::{Histogram, IntCounter, IntGauge};
 
 use crate::kv_router::metrics::KvPublisherMetrics;
@@ -45,6 +47,7 @@ impl CopySeries {
         let count: usize = self.stores.drain().map(|(_, starts)| starts.len()).sum();
         self.resident.sub(count as i64);
         self.outcomes[CLEARED].inc_by(count as u64);
+        self.stores = HashMap::new();
     }
 }
 
@@ -84,15 +87,11 @@ impl CopyLifetimeTracker {
                 }
                 RawKvEvent::Ignored => continue,
             };
-            // Match the normalizer's legacy default, but never invent a tier for
-            // an unknown medium. Remote placements are not worker-local copies.
+            // Remote placements are not worker-local copies.
             if event.locality().is_some_and(|l| l != Locality::Local) {
                 continue;
             }
-            let Some(tier) = event
-                .medium()
-                .map_or(Some(StorageTier::Device), StorageTier::from_kv_medium)
-            else {
+            let Some(tier) = storage_tier_of(event) else {
                 continue;
             };
             let series = self.series.entry((rank, tier, group)).or_insert_with(|| {
@@ -137,7 +136,7 @@ impl CopyLifetimeTracker {
                     }
                     series.resident.dec();
                     let lifetime = batch.ts - start;
-                    if lifetime.is_finite() && lifetime >= 0.0 {
+                    if lifetime >= 0.0 {
                         series.outcomes[REMOVED].inc();
                         series.lifetime.observe(lifetime);
                     } else {
