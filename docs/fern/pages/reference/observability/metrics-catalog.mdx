@@ -360,12 +360,12 @@ Workers that publish KV cache events to the router: vLLM and SGLang with `--kv-e
 | `dynamo_component_kv_publisher_zmq_filtered_events_total` | counter | `event_type`, `reason` | KV events filtered out before conversion. | |
 | `dynamo_component_kv_publisher_zmq_conversion_issues_total` | counter | `event_type`, `reason` | KV events dropped because they could not be converted. | |
 | `dynamo_component_kv_publisher_zmq_suspicious_events_total` | counter | `event_type`, `reason` | Suspicious KV events that were still forwarded. | |
-| `dynamo_component_kv_copy_lifetime_seconds` | histogram | `storage_tier`, `cache_group`, `dp_rank` | Reusable KV copy lifetime from engine store to remove timestamps. | Experimental |
-| `dynamo_component_kv_copies_resident` | gauge | `storage_tier`, `cache_group`, `dp_rank` | Reusable copies observed stored and not yet removed. | Experimental |
-| `dynamo_component_kv_copy_events_total` | counter | `storage_tier`, `cache_group`, `dp_rank`, `outcome` | Copy accounting by `outcome`: `stored`, `removed`, `removed_without_store`, `cleared`, `invalid_timestamp`. | Experimental |
+| `dynamo_component_kv_publisher_copy_lifetime_seconds` | histogram | `storage_tier`, `cache_group`, `dp_rank` | Reusable KV copy lifetime from engine store to remove timestamps. | Experimental |
+| `dynamo_component_kv_publisher_copies_resident` | gauge | `storage_tier`, `cache_group`, `dp_rank` | Reusable copies observed stored and not yet removed. | Experimental |
+| `dynamo_component_kv_publisher_copy_events_total` | counter | `storage_tier`, `cache_group`, `dp_rank`, `outcome` | Copy accounting by `outcome`: `stored`, `removed`, `removed_without_store`, `cleared`, `invalid_timestamp`. | Experimental |
 | `dynamo_component_worker_prefill_completion_enqueue_failures_total` | counter | `reason` | Prefill-completion events dropped because the local publish queue was full or closed. vLLM, SGLang, and TensorRT-LLM aggregated and decode workers only, whether or not they publish KV events. | |
 
-Copy metrics come from worker-local framework ZMQ events, before routing filters. Polling publishers, push sources, and an external state agent do not use this listener. The mocker uses it when its ZMQ event port is set. A removal pairs with the oldest live store of the same block. Clears, event gaps, heartbeat expiry, recovery failure, and shutdown count live copies as `cleared` without recording a lifetime. Tiers are `device`, `host_pinned`, `disk`, and `external`.
+Copy metrics come from worker-local framework ZMQ events, before routing filters; they cover the listener-based worker publishers. The mocker reports them when its ZMQ event port is set, summed across its workers like the other publisher metrics, and does not forward clears. A removal pairs with the oldest live store of the same block. Missing history, fatal recovery errors, undecodable recovery batches, heartbeat expiry, and shutdown count live copies as `cleared` without recording a lifetime; an exhausted round waiting for restart keeps its copies. Tiers are `device`, `host_pinned`, `disk`, and `external`. `cache_group` is the engine group index or `unknown` when the event has no group.
 
 ### Engine State
 

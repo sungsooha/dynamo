@@ -172,7 +172,7 @@ impl KvPublisherMetrics {
                 &[],
                 Some(prometheus::exponential_buckets(0.125, 2.0, 18).unwrap()),
             )
-            .expect("failed to create kv_copy_lifetime_seconds");
+            .expect("failed to create kv_publisher_copy_lifetime_seconds");
         let copies_resident = metrics
             .create_intgaugevec(
                 kv_publisher::COPIES_RESIDENT,
@@ -180,7 +180,7 @@ impl KvPublisherMetrics {
                 copy_labels,
                 &[],
             )
-            .expect("failed to create kv_copies_resident");
+            .expect("failed to create kv_publisher_copies_resident");
         let copy_events_total = metrics
             .create_intcountervec(
                 kv_publisher::COPY_EVENTS_TOTAL,
@@ -188,7 +188,7 @@ impl KvPublisherMetrics {
                 &["storage_tier", "cache_group", "dp_rank", "outcome"],
                 &[],
             )
-            .expect("failed to create kv_copy_events_total");
+            .expect("failed to create kv_publisher_copy_events_total");
 
         Self {
             copy_lifetime_seconds,

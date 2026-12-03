@@ -12,7 +12,6 @@ fn event(kind: &str, hashes: &[u64], medium: &str, group: u32) -> RawKvEvent {
 }
 
 struct Harness {
-    metrics: Arc<KvPublisherMetrics>,
     tracker: CopyLifetimeTracker,
 }
 
@@ -21,7 +20,6 @@ impl Harness {
         let metrics = Arc::new(KvPublisherMetrics::for_test());
         Self {
             tracker: CopyLifetimeTracker::new(Some(metrics.clone()), idempotent),
-            metrics,
         }
     }
     fn apply(&mut self, ts: f64, rank: u32, events: Vec<RawKvEvent>) {
@@ -86,10 +84,8 @@ fn clear_is_rank_local_and_drop_preserves_other_listeners() {
         assert_eq!(s.resident.get(), if *rank == 0 { 0 } else { 1 });
         assert_eq!(s.outcomes[CLEARED].get(), if *rank == 0 { 1 } else { 0 });
     }
-    let metrics = h.metrics.clone();
     let mut other = Harness {
-        metrics: metrics.clone(),
-        tracker: CopyLifetimeTracker::new(Some(metrics), false),
+        tracker: CopyLifetimeTracker::new(h.tracker.metrics.clone(), false),
     };
     other.apply(1., 1, vec![event("BlockStored", &[99], "GPU", 0)]);
     let resident = h.series(1, StorageTier::Device, 0).resident.clone();
@@ -100,6 +96,34 @@ fn clear_is_rank_local_and_drop_preserves_other_listeners() {
     drop(other);
     assert_eq!(resident.get(), 0);
     assert_eq!(cleared.get(), 2);
+}
+
+#[test]
+fn exposed_labels_use_storage_tier_and_cache_group_strings() {
+    let mut h = Harness::new(false);
+    h.apply(1., 0, vec![event("BlockStored", &[1], "CPU", 1)]);
+    let disk_without_group: RawKvEvent = serde_json::from_value(serde_json::json!({
+        "type": "BlockStored", "block_hashes": [2], "medium": "DISK", "group_idx": null,
+        "parent_block_hash": null, "token_ids": [], "block_size": 16
+    }))
+    .unwrap();
+    h.apply(2., 0, vec![disk_without_group]);
+
+    let metrics = h.tracker.metrics.as_ref().unwrap();
+    assert_eq!(
+        metrics
+            .copies_resident
+            .with_label_values(&["host_pinned", "1", "0"])
+            .get(),
+        1
+    );
+    assert_eq!(
+        metrics
+            .copies_resident
+            .with_label_values(&["disk", "unknown", "0"])
+            .get(),
+        1
+    );
 }
 
 #[test]
