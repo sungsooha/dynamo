@@ -15,19 +15,35 @@ use prometheus::{Histogram, IntCounter, IntGauge};
 
 use crate::kv_router::metrics::KvPublisherMetrics;
 
-const STORED: usize = 0;
-const REMOVED: usize = 1;
-const REMOVED_WITHOUT_STORE: usize = 2;
-const CLEARED: usize = 3;
-const INVALID_TIMESTAMP: usize = 4;
+#[repr(usize)]
+#[derive(Clone, Copy)]
+enum Outcome {
+    Stored,
+    Removed,
+    RemovedWithoutStore,
+    Cleared,
+    InvalidTimestamp,
+}
 
-const OUTCOMES: [&str; 5] = [
-    "stored",
-    "removed",
-    "removed_without_store",
-    "cleared",
-    "invalid_timestamp",
-];
+impl Outcome {
+    const ALL: [Self; 5] = [
+        Self::Stored,
+        Self::Removed,
+        Self::RemovedWithoutStore,
+        Self::Cleared,
+        Self::InvalidTimestamp,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Stored => "stored",
+            Self::Removed => "removed",
+            Self::RemovedWithoutStore => "removed_without_store",
+            Self::Cleared => "cleared",
+            Self::InvalidTimestamp => "invalid_timestamp",
+        }
+    }
+}
 
 pub(super) struct CopyLifetimeTracker {
     metrics: Option<Arc<KvPublisherMetrics>>,
@@ -49,7 +65,7 @@ impl CopySeries {
             .map(|starts| starts.len())
             .sum();
         self.resident.sub(count as i64);
-        self.outcomes[CLEARED].inc_by(count as u64);
+        self.outcomes[Outcome::Cleared as usize].inc_by(count as u64);
     }
 }
 
@@ -110,10 +126,13 @@ impl CopyLifetimeTracker {
                     stores: HashMap::new(),
                     lifetime: metrics.copy_lifetime_seconds.with_label_values(labels),
                     resident: metrics.copies_resident.with_label_values(labels),
-                    outcomes: OUTCOMES.map(|outcome| {
-                        metrics
-                            .copy_events_total
-                            .with_label_values(&[tier, &group, &rank, outcome])
+                    outcomes: Outcome::ALL.map(|outcome| {
+                        metrics.copy_events_total.with_label_values(&[
+                            tier,
+                            &group,
+                            &rank,
+                            outcome.label(),
+                        ])
                     }),
                 }
             });
@@ -126,10 +145,10 @@ impl CopyLifetimeTracker {
                     }
                     starts.push_back(batch.ts);
                     series.resident.inc();
-                    series.outcomes[STORED].inc();
+                    series.outcomes[Outcome::Stored as usize].inc();
                 } else {
                     let Some(starts) = series.stores.get_mut(&hash) else {
-                        series.outcomes[REMOVED_WITHOUT_STORE].inc();
+                        series.outcomes[Outcome::RemovedWithoutStore as usize].inc();
                         continue;
                     };
                     let start = starts.pop_front().expect("empty queues are removed");
@@ -139,10 +158,10 @@ impl CopyLifetimeTracker {
                     series.resident.dec();
                     let lifetime = batch.ts - start;
                     if lifetime.is_finite() && lifetime >= 0.0 {
-                        series.outcomes[REMOVED].inc();
+                        series.outcomes[Outcome::Removed as usize].inc();
                         series.lifetime.observe(lifetime);
                     } else {
-                        series.outcomes[INVALID_TIMESTAMP].inc();
+                        series.outcomes[Outcome::InvalidTimestamp as usize].inc();
                     }
                 }
             }

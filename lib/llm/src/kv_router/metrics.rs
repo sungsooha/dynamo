@@ -84,12 +84,6 @@ fn async_overhead_buckets() -> Vec<f64> {
 /// This provides automatic `dynamo_namespace`, `dynamo_component`, and other
 /// hierarchy labels for free.
 pub(crate) struct KvPublisherMetrics {
-    /// Reusable copy lifetime, using engine timestamps before routing filters.
-    pub copy_lifetime_seconds: HistogramVec,
-    /// Copies observed stored and not yet removed.
-    pub copies_resident: IntGaugeVec,
-    /// Copy transitions and accounting gaps by outcome.
-    pub copy_events_total: IntCounterVec,
     /// Total number of raw events dropped by engines before reaching publisher.
     pub engines_dropped_events_total: IntCounter,
     /// Total number of decoded ZMQ KV events by relay stage and event type.
@@ -100,6 +94,12 @@ pub(crate) struct KvPublisherMetrics {
     pub zmq_conversion_issues_total: IntCounterVec,
     /// Total number of suspicious-but-forwarded ZMQ KV events.
     pub zmq_suspicious_events_total: IntCounterVec,
+    /// Reusable copy lifetime, using engine timestamps before routing filters.
+    pub copy_lifetime_seconds: HistogramVec,
+    /// Copies observed stored and not yet removed.
+    pub copies_resident: IntGaugeVec,
+    /// Copy transitions and accounting gaps by outcome.
+    pub copy_events_total: IntCounterVec,
 }
 
 static KV_PUBLISHER_METRICS: OnceLock<Arc<KvPublisherMetrics>> = OnceLock::new();
@@ -167,16 +167,16 @@ impl KvPublisherMetrics {
         let copy_lifetime_seconds = metrics
             .create_histogramvec(
                 kv_publisher::COPY_LIFETIME_SECONDS,
-                "Experimental: reusable KV copy lifetime from engine store to remove timestamps",
+                "Reusable KV copy lifetime from engine store to remove timestamps",
                 copy_labels,
                 &[],
-                Some(prometheus::exponential_buckets(0.125, 2.0, 18).unwrap()),
+                Some(prometheus::exponential_buckets(0.03125, 2.0, 20).unwrap()),
             )
             .expect("failed to create kv_publisher_copy_lifetime_seconds");
         let copies_resident = metrics
             .create_intgaugevec(
                 kv_publisher::COPIES_RESIDENT,
-                "Experimental: observed reusable KV copies stored and not yet removed",
+                "Observed reusable KV copies stored and not yet removed",
                 copy_labels,
                 &[],
             )
@@ -184,7 +184,7 @@ impl KvPublisherMetrics {
         let copy_events_total = metrics
             .create_intcountervec(
                 kv_publisher::COPY_EVENTS_TOTAL,
-                "Experimental: KV copy accounting outcomes",
+                "KV copy accounting outcomes",
                 &["storage_tier", "cache_group", "dp_rank", "outcome"],
                 &[],
             )
